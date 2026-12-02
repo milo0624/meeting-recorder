@@ -11,13 +11,11 @@ const MODEL_LIMITS = {
   "gemini-pro-latest": { rpm: 5, rpd: 100, tpm: 250000 },
 };
 
-// Worker 目前是把整個音檔用 inline base64 塞進 Gemini 的 generateContent 請求，
-// 而不是先呼叫 Gemini File API 拿 URI 再引用——inline 請求本身有大小上限，
-// 實測大約 14MB 原始檔案（base64 後接近 19MB）左右就會被拒絕或逾時。
-// 這裡在送出前先擋掉超過上限的檔案，避免使用者等了老半天才收到失敗訊息，
-// 完全不會影響 App 內建錄音（見上面 24kbps 的調整）；但既有的大檔案上傳
-// （例如外部錄的 1 小時 40MB 錄音）沒辦法用調位元率解決，真的要處理這種
-// 檔案，Worker 端要改成先呼叫 File API 上傳、再用 URI 呼叫 generateContent。
+// Worker 的 /upload 會把整個音檔先上傳到 Gemini File API，但這一步本身
+// 還是有大小上限——實測大約 14MB 原始檔案左右就容易被拒絕或逾時。
+// 這裡在送出前先擋掉超過上限的檔案，避免使用者等了老半天才收到失敗訊息。
+// 外部錄的大檔案（例如 1 小時 40MB 的會議錄音）現在不用再手動轉檔：
+// 下面的 compressAudio() 會在瀏覽器裡自動壓成小 MP3 再送出，見 processAudio()。
 const MAX_UPLOAD_BYTES = 14 * 1024 * 1024;
 
 /* ── 瀏覽器內壓縮：解碼 → 單聲道 16kHz → MP3（lamejs，在背景執行緒編碼）──
