@@ -1,0 +1,728 @@
+"use strict";
+
+/* ── 設定與用量：存在 localStorage（單一裝置使用，跟原 Windows 版
+   用同一台電腦的 SQLite 概念相同，只是換成瀏覽器儲存）───────────── */
+const STORAGE_KEY = "meeting_recorder_settings_v1";
+const USAGE_KEY = "meeting_recorder_usage_v1";
+
+const MODEL_LIMITS = {
+  "gemini-flash-latest": { rpm: 10, rpd: 250, tpm: 250000 },
+  "gemini-flash-lite-latest": { rpm: 15, rpd: 1000, tpm: 250000 },
+  "gemini-pro-latest": { rpm: 5, rpd: 100, tpm: 250000 },
+};
+
+// Worker 的 /upload 會把整個音檔先上傳到 Gemini File API，但這一步本身
+// 還是有大小上限——實測大約 14MB 原始檔案左右就容易被拒絕或逾時。
+// 這裡在送出前先擋掉超過上限的檔案，避免使用者等了老半天才收到失敗訊息。
+// 外部錄的大檔案（例如 1 小時 40MB 的會議錄音）現在不用再手動轉檔：
+// 下面的 compressAudio() 會在瀏覽器裡自動壓成小 MP3 再送出，見 processAudio()。
+const MAX_UPLOAD_BYTES = 14 * 1024 * 1024;
+
+/* ── 瀏覽器內壓縮：解碼 → 單聲道 16kHz → MP3（lamejs，在背景執行緒編碼）──
+   語音辨識不需要高音質：16kHz 單聲道 24kbps，1 小時約 10.8MB，
+   剛好能塞進上面 14MB 的上限。超過約 70 分鐘就自動降到 16kbps / 8kbps。 */
+const COMPRESS_RATE = 16000;
+const COMPRESS_TARGET_BYTES = 13 * 1024 * 1024; // 留一點安全邊際
+
+function pickBitrate(durationSec, targetBytes) {
+  for (const kbps of [24, 16, 8]) {
+    if ((durationSec * kbps * 1000) / 8 <= targetBytes) return kbps;
+  }
+  return 8; // 再長也只能盡量壓了，送出前仍會再檢查一次大小
+}
+
+function decodeToBuffer(arrayBuffer) {
+  const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+  // 用 16kHz 的 OfflineAudioContext 解碼，瀏覽器會直接重新取樣成 16kHz，
+  // 記憶體用量只有 48kHz 解碼的 1/3（長錄音在手機上才不容易爆掉）
+  const ctx = new Ctx(1, COMPRESS_RATE, COMPRESS_RATE);
+  return new Promise((resolve, reject) => {
+    // 舊版 Safari 只支援 callback 寫法，兩種都接
+    const p = ctx.decodeAudioData(arrayBuffer, resolve, reject);
+    if (p && p.then) p.then(resolve, reject);
+  });
+}
+
+function toMonoInt16(audioBuffer) {
+  const n = audioBuffer.length;
+  const chs = [];
+  for (let c = 0; c < audioBuffer.numberOfChannels; c++) chs.push(audioBuffer.getChannelData(c));
+  const out = new Int16Array(n);
+  const k = chs.length;
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    for (let c = 0; c < k; c++) s += chs[c][i];
+    s /= k;
+    out[i] = s < -1 ? -32768 : s > 1 ? 32767 : Math.round(s * 32767);
+  }
+  return out;
+}
+
+/**
+ * 把音檔壓成小 MP3。onProgress(文字) 用來更新畫面。
+ * targetBytes 有給的話，會依錄音長度自動挑位元率，讓結果小於這個大小。
+ */
+async function compressAudio(blob, { targetBytes = COMPRESS_TARGET_BYTES, onProgress = () => {} } = {}) {
+  onProgress("讀取音檔中…");
+  const raw = await blob.arrayBuffer();
+
+  onProgress("解碼音檔中（長錄音需要一點時間）…");
+  let audioBuffer = await decodeToBuffer(raw);
+  const duration = audioBuffer.duration;
+  const kbps = pickBitrate(duration, targetBytes);
+  let samples = toMonoInt16(audioBuffer);
+  audioBuffer = null; // 盡早放掉解碼後的大陣列
+
+  const mins = Math.round(duration / 60);
+  const blobOut = await new Promise((resolve, reject) => {
+    const worker = new Worker("mp3-worker.js");
+    worker.onmessage = (e) => {
+      const m = e.data;
+      if (m.type === "progress") onProgress(`壓縮中…${m.pct}%（約 ${mins} 分鐘錄音，${kbps}kbps）`);
+      else if (m.type === "done") { worker.terminate(); resolve(m.blob); }
+      else if (m.type === "error") { worker.terminate(); reject(new Error(m.message)); }
+    };
+    worker.onerror = (e) => { worker.terminate(); reject(new Error(e.message || "壓縮執行緒錯誤")); };
+    // 用 transfer 直接把記憶體交給 worker，不多複製一份
+    worker.postMessage({ samples, sampleRate: COMPRESS_RATE, kbps }, [samples.buffer]);
+    samples = null;
+  });
+
+  const base = (blob.name || "meeting").replace(/\.[^.]+$/, "");
+  return new File([blobOut], `${base}_壓縮.mp3`, { type: "audio/mpeg" });
+}
+
+function fmtMB(bytes) { return (bytes / 1024 / 1024).toFixed(1) + "MB"; }
+
+/* ── 下載或分享一個檔案（iOS 走分享選單，其他走下載）──────────── */
+async function shareOrDownload(file, title) {
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title });
+      return;
+    } catch { /* 使用者取消分享，改走下載 */ }
+  }
+  const url = URL.createObjectURL(file);
+  const a = document.createElement("a");
+  a.href = url; a.download = file.name;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function loadSettings() {
+  try {
+    return { model: "gemini-flash-latest", workerUrl: "", userId: "", ...JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}") };
+  } catch {
+    return { model: "gemini-flash-latest", workerUrl: "", userId: "" };
+  }
+}
+function saveSettings(s) {
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(s));
+}
+
+function loadUsage() {
+  try {
+    return JSON.parse(localStorage.getItem(USAGE_KEY) || "[]");
+  } catch {
+    return [];
+  }
+}
+function recordUsage(entry) {
+  const rows = loadUsage();
+  rows.push({ ts: Date.now(), ...entry });
+  // 只留 3 天內的資料，避免 localStorage 無限長大
+  const cutoff = Date.now() - 3 * 24 * 3600 * 1000;
+  localStorage.setItem(USAGE_KEY, JSON.stringify(rows.filter(r => r.ts >= cutoff)));
+}
+function usageStats(model) {
+  const limits = MODEL_LIMITS[model] || MODEL_LIMITS["gemini-flash-latest"];
+  const rows = loadUsage();
+  const now = Date.now();
+
+  // RPD 用「太平洋時間」的日期分界，跟原本 Windows 版一致
+  const pacToday = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit",
+  }).format(now);
+
+  let rpd = 0, rpm = 0, tpm = 0, tokensToday = 0;
+  for (const r of rows) {
+    const pacDate = new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/Los_Angeles", year: "numeric", month: "2-digit", day: "2-digit",
+    }).format(r.ts);
+    if (pacDate === pacToday) { rpd += 1; tokensToday += r.total || 0; }
+    if (now - r.ts <= 60_000) { rpm += 1; tpm += r.total || 0; }
+  }
+  return {
+    rpd: { used: rpd, limit: limits.rpd },
+    rpm: { used: rpm, limit: limits.rpm },
+    tpm: { used: tpm, limit: limits.tpm },
+  };
+}
+function wouldExceed(model) {
+  const s = usageStats(model);
+  const hit = [];
+  if (s.rpd.limit && s.rpd.used >= s.rpd.limit) hit.push(`今日請求數已達上限 ${s.rpd.used}/${s.rpd.limit}（RPD）`);
+  if (s.rpm.limit && s.rpm.used >= s.rpm.limit) hit.push(`本分鐘請求數已達上限 ${s.rpm.used}/${s.rpm.limit}（RPM）`);
+  if (s.tpm.limit && s.tpm.used >= s.tpm.limit) hit.push(`本分鐘 token 數已達上限 ${s.tpm.used}/${s.tpm.limit}（TPM）`);
+  return hit;
+}
+
+/* ── 報告樣板（對應原本的 report.py）─────────────────────────── */
+function cleanFragment(raw) {
+  let text = (raw || "").trim();
+  const m = text.match(/^```[a-zA-Z]*\s*([\s\S]*?)\s*```$/);
+  if (m) text = m[1].trim();
+  return text;
+}
+function buildDocument(fragment, title = "會議記錄") {
+  const generatedAt = new Date().toLocaleString("zh-TW", { hour12: false });
+  return `<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${title}</title>
+<style>
+  body{font-family:"PingFang TC","Noto Sans TC",-apple-system,sans-serif;line-height:1.7;color:#222;background:#f5f6f8;margin:0;padding:32px 16px;}
+  .report{max-width:860px;margin:0 auto;background:#fff;padding:40px 48px;border-radius:12px;box-shadow:0 2px 16px rgba(0,0,0,.08);}
+  h1{font-size:24px;margin:0 0 4px;}
+  .meta{color:#888;font-size:13px;margin-bottom:28px;border-bottom:2px solid #eee;padding-bottom:16px;}
+  h2{font-size:19px;color:#1a5e2e;margin:32px 0 12px;border-left:4px solid #2c7a3d;padding-left:10px;}
+  h3{font-size:16px;margin:20px 0 8px;}
+  ul,ol{padding-left:22px;} li{margin:4px 0;}
+  table{border-collapse:collapse;width:100%;margin:12px 0;font-size:14px;}
+  th,td{border:1px solid #d9dce1;padding:8px 12px;text-align:left;vertical-align:top;}
+  th{background:#eef3ef;font-weight:600;}
+  blockquote{border-left:3px solid #ccc;margin:12px 0;padding:4px 16px;color:#555;}
+</style></head><body><div class="report">
+<h1>${title}</h1><div class="meta">產生時間：${generatedAt}　·　會議錄音助理（Gemini）</div>
+${cleanFragment(fragment)}
+</div></body></html>`;
+}
+function buildPreview(fragment) {
+  return `<style>
+    body{font-family:"PingFang TC","Noto Sans TC",-apple-system,sans-serif;color:#222;margin:12px;}
+    h2{color:#1a5e2e;} table{border-collapse:collapse;} th,td{border:1px solid #bbb;padding:4px 8px;} th{background:#eef3ef;}
+  </style>${cleanFragment(fragment)}`;
+}
+
+/* ── DOM 參照 ─────────────────────────────────────────────────── */
+const $ = (id) => document.getElementById(id);
+const elapsedEl = $("elapsed");
+const statusText = $("statusText");
+const statusDot = $("statusDot");
+const recordBtn = $("recordBtn");
+const recordLabel = $("recordLabel");
+const extraInput = $("extraInput");
+const busyRow = $("busyRow");
+const busyText = $("busyText");
+const vuSegs = Array.from(document.querySelectorAll(".vu__seg"));
+const resultSection = $("resultSection");
+const resultFrame = $("resultFrame");
+const saveBtn = $("saveBtn");
+const downloadRawBtn = $("downloadRawBtn");
+
+let settings = loadSettings();
+let lastReportHtml = null;
+let lastFailedBlob = null; // 處理失敗時保留這次的錄音，供使用者下載救援
+
+/* ── 錄音狀態 ─────────────────────────────────────────────────── */
+let mediaRecorder = null;
+let mediaStream = null;
+let chunks = [];
+let recording = false;
+let starting = false; // 防止快速連點時重複啟動（會造成多組計時器疊加，停止時清不乾淨）
+let startedAt = 0;
+let timerHandle = null;
+let audioCtx = null, analyser = null, analyserData = null, vuHandle = null;
+
+async function startRecording() {
+  if (recording || starting) return; // 錄音中或正在啟動時，忽略重複點擊
+  starting = true;
+  downloadRawBtn.hidden = true;
+  lastFailedBlob = null;
+  recordBtn.disabled = true; // 取得麥克風權限的過程中先鎖住按鈕，避免連點
+
+  try {
+    mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+  } catch (e) {
+    alert("無法取得麥克風權限：" + e.message);
+    starting = false;
+    recordBtn.disabled = false;
+    return;
+  }
+
+  chunks = [];
+  // 錄音格式優先順序：iOS/Safari 只支援 audio/mp4（AAC）——這剛好是 Gemini
+  // 官方支援的格式之一。Chrome/Android 才會落到 ogg/webm。
+  // webm 不在 Gemini 官方文件列出的支援格式（WAV/MP3/AIFF/AAC/OGG/FLAC）內，
+  // 只是實務上多半也能被接受；若上傳失敗，優先確認是不是卡在這裡。
+  const candidates = ["audio/mp4", "audio/ogg;codecs=opus", "audio/webm;codecs=opus"];
+  const mimeType = candidates.find((t) => MediaRecorder.isTypeSupported(t)) || "";
+  // 語音錄音不需要音樂等級的位元率。原本用 48kbps，1 小時的會議約 21.6MB，
+  // 已經超過下面 MAX_UPLOAD_BYTES（14MB）的安全上限；降到 24kbps 之後
+  // 1 小時約 10.8MB，錄到 80 分鐘左右才會撞到上限，語音清晰度仍然足夠。
+  const recorderOptions = mimeType ? { mimeType, audioBitsPerSecond: 24000 } : { audioBitsPerSecond: 24000 };
+  mediaRecorder = new MediaRecorder(mediaStream, recorderOptions);
+  mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) chunks.push(e.data); };
+  mediaRecorder.onstop = onRecordingStopped;
+  mediaRecorder.start(1000);
+
+  // VU 音量表：AnalyserNode 讀即時音量
+  audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  const src = audioCtx.createMediaStreamSource(mediaStream);
+  analyser = audioCtx.createAnalyser();
+  analyser.fftSize = 512;
+  analyserData = new Uint8Array(analyser.frequencyBinCount);
+  src.connect(analyser);
+
+  // 保險起見，啟動新計時器前先清掉任何殘留的舊計時器（理論上不該有，但避免萬一）
+  if (timerHandle) clearInterval(timerHandle);
+  if (vuHandle) clearInterval(vuHandle);
+
+  recording = true;
+  starting = false;
+  recordBtn.disabled = false;
+  startedAt = Date.now();
+  recordBtn.setAttribute("aria-pressed", "true");
+  statusDot.classList.add("live");
+  recordLabel.textContent = "再按一次停止";
+  statusText.textContent = "錄音中…";
+
+  timerHandle = setInterval(tick, 200);
+  vuHandle = setInterval(updateVu, 80);
+}
+
+function tick() {
+  const secs = Math.floor((Date.now() - startedAt) / 1000);
+  const m = String(Math.floor(secs / 60)).padStart(2, "0");
+  const s = String(secs % 60).padStart(2, "0");
+  elapsedEl.textContent = `${m}:${s}`;
+}
+
+function updateVu() {
+  analyser.getByteTimeDomainData(analyserData);
+  let sum = 0;
+  for (const v of analyserData) { const d = v - 128; sum += d * d; }
+  const rms = Math.sqrt(sum / analyserData.length) / 128; // 0~1
+  const level = Math.min(1, rms * 4); // 稍微放大方便觀察
+  const litCount = Math.round(level * vuSegs.length);
+  vuSegs.forEach((seg, i) => seg.classList.toggle("on", i < litCount));
+
+  if (level < 0.02) {
+    statusText.textContent = "錄音中… ⚠ 目前收不到聲音，請確認麥克風權限與是否靜音";
+  } else {
+    statusText.textContent = "錄音中… 🔊 有收到聲音";
+  }
+}
+
+function stopRecording() {
+  if (!recording) return;
+  recording = false;
+  clearInterval(timerHandle);
+  clearInterval(vuHandle);
+  vuSegs.forEach((seg) => seg.classList.remove("on"));
+  recordBtn.setAttribute("aria-pressed", "false");
+  statusDot.classList.remove("live");
+  recordLabel.textContent = "按下開始錄音";
+  mediaRecorder.stop();
+  mediaStream.getTracks().forEach((t) => t.stop());
+  if (audioCtx) audioCtx.close();
+}
+
+async function onRecordingStopped() {
+  statusText.textContent = "錄音結束，準備送出給 Gemini…";
+  const blob = new Blob(chunks, { type: mediaRecorder.mimeType });
+  await processAudio(blob);
+}
+
+/* ── Worker 呼叫的輔助函式 ────────────────────────────────────── */
+// Cloudflare 自己的錯誤頁（例如 524 逾時）轉成看得懂的訊息
+function cfError(status, body) {
+  if (status === 524 || /error code: 524/.test(body || "")) {
+    return "等候超過 100 秒，被 Cloudflare 中斷（524）。請確認 Worker 已更新成最新版。";
+  }
+  return null;
+}
+
+class GeminiError extends Error {
+  constructor(status, message) { super(`（${status}）${message}`); this.status = status; }
+}
+
+// 呼叫一次 /generate，讀 Gemini 的串流（SSE），回傳 { text, usage }
+async function generateOnce({ base, user, file, model, extra, focus }) {
+  const res = await fetch(base + "/generate", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ user, file, model, extra, focus }),
+  });
+  if (!res.ok) {
+    const t = await res.text();
+    throw new GeminiError(res.status, cfError(res.status, t) || t);
+  }
+
+  const reader = res.body.getReader();
+  const dec = new TextDecoder();
+  let buf = "", text = "", usage = {};
+  const handleEvent = (raw) => {
+    let ev = "message", data = "";
+    for (const line of raw.split(/\r?\n/)) {
+      if (line.startsWith("event:")) ev = line.slice(6).trim();
+      else if (line.startsWith("data:")) data += line.slice(5).trim();
+    }
+    if (!data) return; // ": ping" 之類的註解行
+    const j = JSON.parse(data);
+    if (ev === "error") throw new GeminiError(j.status || 500, j.message || "未知錯誤");
+    if (j.error) throw new GeminiError(j.error.code || 500, j.error.message || "未知錯誤");
+    const parts = j.candidates?.[0]?.content?.parts || [];
+    text += parts.map((p) => p.text || "").join("");
+    if (j.usageMetadata) usage = j.usageMetadata;
+  };
+
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let idx;
+    while ((idx = buf.search(/\r?\n\r?\n/)) >= 0) {
+      const raw = buf.slice(0, idx);
+      buf = buf.slice(idx).replace(/^\r?\n\r?\n/, "");
+      handleEvent(raw);
+    }
+    busyText.textContent = text
+      ? `Gemini 撰寫中…已產生 ${text.length.toLocaleString()} 字`
+      : "Gemini 正在聽錄音（長錄音需要一點時間）…";
+  }
+  if (buf.trim()) handleEvent(buf);
+  if (!text) throw new GeminiError(500, "Gemini 沒有回傳內容（可能被中斷），請再試一次。");
+  return { text, usage };
+}
+
+// Gemini 太忙（503/500）時自動等一下再試；同模型試 4 次，最後改用 flash-lite
+async function generateWithRetry(opts) {
+  const plan = [0, 5, 15, 30].map((d) => ({ model: opts.model, delay: d }));
+  if (opts.model !== "gemini-flash-lite-latest") plan.push({ model: "gemini-flash-lite-latest", delay: 5 });
+  let lastErr;
+  for (let i = 0; i < plan.length; i++) {
+    const step = plan[i];
+    const wasNetworkError = lastErr && !(lastErr instanceof GeminiError);
+    for (let s = step.delay; s > 0; s--) {
+      busyText.textContent = `${wasNetworkError ? "網路連線中斷" : "Gemini 目前太忙"}，${s} 秒後重試（第 ${i + 1}/${plan.length} 次）…`;
+      await sleep(1000);
+    }
+    busyText.textContent = "Gemini 正在聽錄音（長錄音需要一點時間）…";
+    try {
+      const r = await generateOnce({ ...opts, model: step.model });
+      return { ...r, modelUsed: step.model };
+    } catch (e) {
+      lastErr = e;
+      // /generate 現在是長時間的串流連線（見 worker/worker.js），手機在這段
+      // 期間切換 Wi-Fi/行動網路、進電梯或隧道，很容易讓連線中途斷掉——
+      // 這種情況丟出的是普通的 fetch 錯誤，不是 GeminiError，但一樣值得
+      // 重試，不然錄很久的會議常常就因為幾秒鐘的訊號空白整個失敗，還要
+      // 使用者自己重新上傳一次。真正不該重試的只有 Gemini 自己回報的
+      // 4xx（額度用完、缺少檔案資訊等）——那些重試也不會變好。
+      const isNetworkError = !(e instanceof GeminiError);
+      const isRetryableGeminiError = e instanceof GeminiError && (e.status === 503 || e.status === 500);
+      if (!isNetworkError && !isRetryableGeminiError) throw e;
+    }
+  }
+  throw lastErr;
+}
+
+function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+/* ── 呼叫 Worker（Gemini 處理）────────────────────────────────── */
+async function processAudio(blob) {
+  if (!settings.workerUrl) {
+    alert("尚未設定 Worker 端點網址，請先到「⚙ 設定」填寫。");
+    openSettings();
+    return;
+  }
+
+  // 太大的檔案先在瀏覽器裡自動壓縮成小 MP3，再送出
+  if (blob.size > MAX_UPLOAD_BYTES) {
+    const before = blob.size;
+    setBusy(true, `檔案 ${fmtMB(before)} 超過上限，先自動壓縮…`);
+    try {
+      blob = await compressAudio(blob, { onProgress: (t) => { busyText.textContent = t; } });
+      statusText.textContent = `已壓縮：${fmtMB(before)} → ${fmtMB(blob.size)}`;
+    } catch (e) {
+      console.error(e);
+      statusText.textContent = "自動壓縮失敗。";
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (blob.size > MAX_UPLOAD_BYTES) {
+    const mb = (blob.size / 1024 / 1024).toFixed(1);
+    const limitMb = (MAX_UPLOAD_BYTES / 1024 / 1024).toFixed(0);
+    statusText.textContent = `檔案 ${mb}MB 超過目前上限（約 ${limitMb}MB），已取消上傳。`;
+    alert(
+      `這個音檔有 ${mb}MB，自動壓縮後仍超過上限（約 ${limitMb}MB），或壓縮失敗` +
+      `（手機記憶體不足時常見，通常是錄音太長）。\n\n` +
+      `可以試試：\n` +
+      `1) 改用電腦瀏覽器開這個網頁上傳，電腦記憶體比較夠；\n` +
+      `2) 把長會議切成幾段，分開上傳、分開產生記錄。`
+    );
+    return;
+  }
+
+  const hit = wouldExceed(settings.model);
+  if (hit.length && !confirm(hit.join("\n") + "\n\n仍要嘗試送出嗎？")) {
+    statusText.textContent = "已取消送出。";
+    return;
+  }
+
+  setBusy(true, "上傳音檔並請 Gemini 整理會議記錄…");
+  try {
+    // 上傳的既有檔案（File 物件）保留原始檔名/副檔名，錄音產生的 Blob 才用猜的
+    const filename =
+      typeof File !== "undefined" && blob instanceof File && blob.name
+        ? blob.name
+        : "meeting." + (blob.type.includes("mp4") ? "m4a" : blob.type.includes("ogg") ? "ogg" : "webm");
+    const base = settings.workerUrl.replace(/\/$/, "");
+    const user = settings.userId || "";
+
+    // ① 上傳音檔到 Gemini（Worker 很快就回應）
+    busyText.textContent = "上傳音檔中…";
+    const form = new FormData();
+    form.append("audio", blob, filename);
+    form.append("user", user);
+    const upRes = await fetch(base + "/upload", { method: "POST", body: form });
+    const upText = await upRes.text();
+    if (upRes.status === 404) throw new Error("Worker 還是舊版（找不到 /upload），請到 Cloudflare 更新 Worker 程式碼。");
+    if (!upRes.ok) throw new Error(cfError(upRes.status, upText) || upText || `上傳失敗（${upRes.status}）`);
+    const { file } = JSON.parse(upText);
+
+    // ② 請 Gemini 產生會議記錄（串流，邊寫邊傳回來）；太忙就自動重試
+    const { text, usage, modelUsed } = await generateWithRetry({
+      base, user, file,
+      model: settings.model,
+      extra: extraInput.value || "",
+      focus: $("focusSelect").value || "general",
+    });
+
+    // ③ 刪掉 Gemini 上的暫存檔（失敗也沒關係）
+    fetch(base + "/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user, name: file.name }),
+    }).catch(() => {});
+
+    recordUsage({
+      model: modelUsed,
+      prompt: usage.promptTokenCount || 0,
+      output: usage.candidatesTokenCount || 0,
+      total: usage.totalTokenCount || 0,
+    });
+    lastReportHtml = text;
+    resultFrame.srcdoc = buildPreview(text);
+    resultSection.hidden = false;
+    saveBtn.disabled = false;
+    statusText.textContent = `完成。本次用了 ${(usage.totalTokenCount || 0).toLocaleString()} tokens。` +
+      (modelUsed !== settings.model ? `（${settings.model} 太忙，改用 ${modelUsed} 產生）` : "");
+    downloadRawBtn.hidden = true; // 成功了就不用留救援按鈕
+    lastFailedBlob = null;
+  } catch (e) {
+    const msg = String(e.message || e);
+    if (/429|resource_exhausted|quota|rate limit/i.test(msg)) {
+      statusText.textContent = "已達免費額度上限（429），請稍後再試。";
+    } else {
+      statusText.textContent = "處理失敗，請重試。";
+    }
+    lastFailedBlob = blob; // 保留這次的錄音，讓使用者能救回原始檔案
+    downloadRawBtn.hidden = false;
+    alert("處理失敗：\n" + msg);
+  } finally {
+    setBusy(false);
+    updateQuotaPanel();
+  }
+}
+
+function setBusy(busy, msg) {
+  busyRow.hidden = !busy;
+  busyText.textContent = msg || "處理中…";
+  recordBtn.disabled = busy;
+  uploadTriggerBtn.disabled = busy;
+  compressTriggerBtn.disabled = busy;
+}
+
+/* ── 用量面板 ─────────────────────────────────────────────────── */
+function updateQuotaPanel() {
+  const s = usageStats(settings.model);
+  applyMeter("rpd", s.rpd);
+  applyMeter("rpm", s.rpm);
+  applyMeter("tpm", s.tpm);
+}
+function applyMeter(key, item) {
+  const ratio = item.limit ? item.used / item.limit : 0;
+  $(key + "Num").textContent = `${item.used.toLocaleString()}/${item.limit.toLocaleString()}`;
+  const fill = $(key + "Fill");
+  fill.style.width = Math.min(100, ratio * 100) + "%";
+  fill.style.background = ratio >= 1 ? "var(--danger)" : ratio >= 0.8 ? "var(--warn)" : "var(--ok)";
+}
+
+/* ── 設定畫面（版面切換，不是懸浮視窗）───────────────────────── */
+const mainView = $("mainView");
+const settingsView = $("settingsView");
+function openSettings() {
+  $("workerUrl").value = settings.workerUrl;
+  $("modelSelect").value = settings.model;
+  $("userIdInput").value = settings.userId || "";
+  mainView.hidden = true;
+  settingsView.hidden = false;
+}
+function closeSettings() {
+  settingsView.hidden = true;
+  mainView.hidden = false;
+}
+
+$("settingsBtn").addEventListener("click", openSettings);
+$("settingsCancel").addEventListener("click", closeSettings);
+$("settingsBack").addEventListener("click", closeSettings);
+$("settingsSave").addEventListener("click", () => {
+  try {
+    let url = $("workerUrl").value.trim();
+    if (url && !/^https?:\/\//i.test(url)) {
+      url = "https://" + url; // 忘記打 https:// 時自動補上
+    }
+    settings.workerUrl = url;
+    settings.model = $("modelSelect").value;
+    settings.userId = $("userIdInput").value.trim();
+    saveSettings(settings);
+    updateQuotaPanel();
+    closeSettings();
+    statusText.textContent = "設定已儲存。";
+  } catch (e) {
+    alert("儲存失敗：" + (e && e.message ? e.message : e));
+  }
+});
+
+/* ── 錄音按鈕 ─────────────────────────────────────────────────── */
+recordBtn.addEventListener("click", () => {
+  if (recording) stopRecording();
+  else startRecording();
+});
+
+/* ── 上傳既有錄音檔（不用錄音，直接選檔案） ───────────────────── */
+const uploadTriggerBtn = $("uploadTriggerBtn");
+const compressTriggerBtn = $("compressTriggerBtn");
+const fileInput = $("fileInput");
+let fileMode = "process"; // "process"：送給 Gemini；"compress"：只壓縮、下載
+
+uploadTriggerBtn.addEventListener("click", () => {
+  if (recording) {
+    alert("正在錄音中，請先停止錄音再上傳檔案。");
+    return;
+  }
+  fileMode = "process";
+  fileInput.click();
+});
+
+compressTriggerBtn.addEventListener("click", () => {
+  if (recording) {
+    alert("正在錄音中，請先停止錄音再選檔案。");
+    return;
+  }
+  fileMode = "compress";
+  fileInput.click();
+});
+
+fileInput.addEventListener("change", async () => {
+  const file = fileInput.files && fileInput.files[0];
+  fileInput.value = ""; // 清空，讓同一個檔案下次還能再選一次
+  if (!file) return;
+
+  elapsedEl.textContent = "--:--";
+
+  if (fileMode === "compress") {
+    await compressOnly(file);
+    return;
+  }
+
+  statusText.textContent = `已選擇檔案：${file.name}，準備送出給 Gemini…`;
+  await processAudio(file);
+});
+
+/* ── 只壓縮、不送出：直接把小 MP3 下載 / 分享出去 ─────────────── */
+const compressedDownloadBtn = $("compressedDownloadBtn");
+let lastCompressedFile = null;
+compressedDownloadBtn.addEventListener("click", () => {
+  if (lastCompressedFile) shareOrDownload(lastCompressedFile, "壓縮後的錄音");
+});
+
+async function compressOnly(file) {
+  compressedDownloadBtn.hidden = true;
+  lastCompressedFile = null;
+  setBusy(true, "準備壓縮…");
+  try {
+    // 只壓縮時固定用 24kbps（語音清楚、檔案小）；超長錄音才自動再降
+    const out = await compressAudio(file, { onProgress: (t) => { busyText.textContent = t; } });
+    const pct = Math.round((1 - out.size / file.size) * 100);
+    statusText.textContent = `壓縮完成：${fmtMB(file.size)} → ${fmtMB(out.size)}（${pct > 0 ? "減少 " + pct + "%" : "原檔已經很小"}）`;
+    // iOS 的分享選單一定要「使用者剛點擊」才能開，壓縮完不能自動跳，
+    // 所以顯示一顆按鈕讓使用者自己按
+    lastCompressedFile = out;
+    compressedDownloadBtn.textContent = `💾 下載壓縮後的錄音（${fmtMB(out.size)}）`;
+    compressedDownloadBtn.hidden = false;
+  } catch (e) {
+    console.error(e);
+    statusText.textContent = "壓縮失敗。";
+    alert(
+      "壓縮失敗：" + (e && e.message ? e.message : e) +
+      "\n\n若是很長的錄音，手機可能記憶體不足，可以改用電腦瀏覽器開這個網頁再試一次。"
+    );
+  } finally {
+    setBusy(false);
+  }
+}
+
+/* ── 下載 / 分享報告 ──────────────────────────────────────────── */
+saveBtn.addEventListener("click", async () => {
+  if (!lastReportHtml) return;
+  const html = buildDocument(lastReportHtml);
+  const ts = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+  const file = new File([html], `minutes_${ts}.html`, { type: "text/html" });
+
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: "會議記錄" });
+      return;
+    } catch { /* 使用者取消分享，改走下載 */ }
+  }
+  const url = URL.createObjectURL(file);
+  const a = document.createElement("a");
+  a.href = url; a.download = file.name;
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+});
+
+/* ── 處理失敗時的救援：下載原始錄音檔 ─────────────────────────── */
+downloadRawBtn.addEventListener("click", async () => {
+  if (!lastFailedBlob) return;
+  const ext = lastFailedBlob.type.includes("mp4") ? "m4a" : lastFailedBlob.type.includes("ogg") ? "ogg" : "webm";
+  const ts = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+  const filename = lastFailedBlob.name || `meeting_${ts}.${ext}`;
+  const file = new File([lastFailedBlob], filename, { type: lastFailedBlob.type || "application/octet-stream" });
+
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try {
+      await navigator.share({ files: [file], title: "會議錄音（處理失敗，原始檔案）" });
+      return;
+    } catch { /* 使用者取消分享，改走下載 */ }
+  }
+  const url = URL.createObjectURL(file);
+  const a = document.createElement("a");
+  a.href = url; a.download = file.name;
+  document.body.appendChild(a); a.click(); a.remove();
+  URL.revokeObjectURL(url);
+});
+
+/* ── 初始化 ───────────────────────────────────────────────────── */
+updateQuotaPanel();
+
+if ("serviceWorker" in navigator) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("sw.js").catch(() => {});
+  });
+}
