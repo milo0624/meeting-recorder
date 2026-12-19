@@ -403,8 +403,9 @@ async function generateWithRetry(opts) {
   let lastErr;
   for (let i = 0; i < plan.length; i++) {
     const step = plan[i];
+    const wasNetworkError = lastErr && !(lastErr instanceof GeminiError);
     for (let s = step.delay; s > 0; s--) {
-      busyText.textContent = `Gemini 目前太忙，${s} 秒後重試（第 ${i + 1}/${plan.length} 次）…`;
+      busyText.textContent = `${wasNetworkError ? "網路連線中斷" : "Gemini 目前太忙"}，${s} 秒後重試（第 ${i + 1}/${plan.length} 次）…`;
       await sleep(1000);
     }
     busyText.textContent = "Gemini 正在聽錄音（長錄音需要一點時間）…";
@@ -413,7 +414,15 @@ async function generateWithRetry(opts) {
       return { ...r, modelUsed: step.model };
     } catch (e) {
       lastErr = e;
-      if (!(e instanceof GeminiError) || (e.status !== 503 && e.status !== 500)) throw e;
+      // /generate 現在是長時間的串流連線（見 worker/worker.js），手機在這段
+      // 期間切換 Wi-Fi/行動網路、進電梯或隧道，很容易讓連線中途斷掉——
+      // 這種情況丟出的是普通的 fetch 錯誤，不是 GeminiError，但一樣值得
+      // 重試，不然錄很久的會議常常就因為幾秒鐘的訊號空白整個失敗，還要
+      // 使用者自己重新上傳一次。真正不該重試的只有 Gemini 自己回報的
+      // 4xx（額度用完、缺少檔案資訊等）——那些重試也不會變好。
+      const isNetworkError = !(e instanceof GeminiError);
+      const isRetryableGeminiError = e instanceof GeminiError && (e.status === 503 || e.status === 500);
+      if (!isNetworkError && !isRetryableGeminiError) throw e;
     }
   }
   throw lastErr;
