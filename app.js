@@ -31,6 +31,14 @@ function pickBitrate(durationSec, targetBytes) {
   return 8; // 再長也只能盡量壓了，送出前仍會再檢查一次大小
 }
 
+/* ── 長錄音自動分段 ──
+   一次丟 100 多分鐘給 Gemini 只做一份摘要，後半段很容易被略過，
+   所以超過 40 分鐘就切成每段約 35 分鐘，各自整理再合併成一份。 */
+const SPLIT_OVER_SEC = 40 * 60;
+const SEGMENT_SEC = 35 * 60;
+// 讀不到長度的檔案，超過這個大小就先解碼確認（24kbps 約 40 分鐘 = 7MB）
+const PROBE_BYTES = 4 * 1024 * 1024;
+
 function decodeToBuffer(arrayBuffer) {
   const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
   // 用 16kHz 的 OfflineAudioContext 解碼，瀏覽器會直接重新取樣成 16kHz，
@@ -63,17 +71,178 @@ function toMonoInt16(audioBuffer) {
  * targetBytes 有給的話，會依錄音長度自動挑位元率，讓結果小於這個大小。
  */
 async function compressAudio(blob, { targetBytes = COMPRESS_TARGET_BYTES, onProgress = () => {} } = {}) {
+  const samples = await decodeToSamples(blob, onProgress);
+  const kbps = pickBitrate(samples.length / COMPRESS_RATE, targetBytes);
+  const base = (blob.name || "meeting").replace(/\.[^.]+$/, "");
+  return encodeMp3(samples, kbps, `${base}_壓縮.mp3`, onProgress);
+}
+
+async function decodeToSamples(blob, onProgress) {
+  const source = await openAudio(blob, onProgress);
+  return source.read(0, source.length, onProgress);
+}
+
+/* 開啟音檔，回傳 { length, read(from, to) }，單位是 16kHz 的取樣數。
+   瀏覽器一次解碼整個長檔會失敗（48kHz 約 90 分鐘就超過單次上限），手機記憶體
+   也不夠。所以 iPhone / Apple Watch 的 .m4a 改成每次只讀 5 分鐘來解碼；
+   其他格式才用原本的整檔解碼。 */
+async function openAudio(blob, onProgress) {
   onProgress("讀取音檔中…");
-  const raw = await blob.arrayBuffer();
-
+  try {
+    const aac = await parseM4a(blob);
+    if (aac) {
+      const source = aacSource(blob, aac);
+      await source.read(0, Math.min(source.length, COMPRESS_RATE * 5), () => {}); // 先試解 5 秒
+      return source;
+    }
+  } catch (e) {
+    console.warn("無法分段讀取，改用整檔解碼", e);
+  }
   onProgress("解碼音檔中（長錄音需要一點時間）…");
-  let audioBuffer = await decodeToBuffer(raw);
-  const duration = audioBuffer.duration;
-  const kbps = pickBitrate(duration, targetBytes);
-  let samples = toMonoInt16(audioBuffer);
-  audioBuffer = null; // 盡早放掉解碼後的大陣列
+  const all = toMonoInt16(await decodeToBuffer(await blob.arrayBuffer()));
+  return { length: all.length, read: async (from, to) => all.slice(from, to) };
+}
 
-  const mins = Math.round(duration / 60);
+const AAC_FRAME = 1024; // 每個 AAC 音框的取樣數
+const DECODE_CHUNK_SEC = 300;
+
+function aacSource(blob, { sizes, offsets, rate, rateIndex, channels }) {
+  const length = Math.floor((sizes.length * AAC_FRAME * COMPRESS_RATE) / rate);
+  const toFrame = (n) => Math.min(sizes.length, Math.round((n / COMPRESS_RATE) * (rate / AAC_FRAME)));
+
+  // 把第 a～b 個音框加上 ADTS 標頭，變成瀏覽器能單獨解碼的 AAC 檔
+  async function decodeFrames(a, b) {
+    const lo = offsets[a], hi = offsets[b - 1] + sizes[b - 1];
+    const raw = new Uint8Array(await blob.slice(lo, hi).arrayBuffer());
+    let total = 0;
+    for (let i = a; i < b; i++) total += sizes[i] + 7;
+    const out = new Uint8Array(total);
+    let w = 0;
+    for (let i = a; i < b; i++) {
+      const len = sizes[i] + 7;
+      out[w] = 0xff;
+      out[w + 1] = 0xf1;
+      out[w + 2] = (1 << 6) | (rateIndex << 2) | (channels >> 2); // AAC-LC
+      out[w + 3] = ((channels & 3) << 6) | (len >> 11);
+      out[w + 4] = (len >> 3) & 0xff;
+      out[w + 5] = ((len & 7) << 5) | 0x1f;
+      out[w + 6] = 0xfc;
+      out.set(raw.subarray(offsets[i] - lo, offsets[i] - lo + sizes[i]), w + 7);
+      w += len;
+    }
+    return toMonoInt16(await decodeToBuffer(out.buffer));
+  }
+
+  return {
+    length,
+    async read(from, to, onProgress = () => {}) {
+      const a = toFrame(from), b = toFrame(to);
+      const step = Math.ceil((DECODE_CHUNK_SEC * rate) / AAC_FRAME);
+      const out = new Int16Array(to - from);
+      for (let f = a; f < b; f += step) {
+        onProgress(`解碼音檔中…${Math.floor(((f - a) / (b - a)) * 100)}%`);
+        const part = await decodeFrames(f, Math.min(b, f + step));
+        const at = Math.floor(((f - a) * AAC_FRAME * COMPRESS_RATE) / rate);
+        if (at < out.length) out.set(part.subarray(0, out.length - at), at);
+      }
+      return out;
+    },
+  };
+}
+
+// 讀 .m4a 的索引，找出每個 AAC 音框的位置。不是一般的 AAC-LC m4a 就回傳 null
+async function parseM4a(blob) {
+  const u32 = (d, o) => d.getUint32(o);
+  const tag = (d, o) => String.fromCharCode(d.getUint8(o), d.getUint8(o + 1), d.getUint8(o + 2), d.getUint8(o + 3));
+
+  // 最外層只讀每個區塊的標頭，不把整個檔案載入記憶體
+  let moov = null;
+  for (let pos = 0; pos + 8 <= blob.size; ) {
+    const h = new DataView(await blob.slice(pos, pos + 16).arrayBuffer());
+    let size = u32(h, 0);
+    const type = tag(h, 4);
+    if (pos === 0 && type !== "ftyp") return null;
+    if (size === 1) size = u32(h, 8) * 2 ** 32 + u32(h, 12);
+    if (size === 0) size = blob.size - pos;
+    if (size < 8) return null;
+    if (type === "moov") { moov = new DataView(await blob.slice(pos + 8, pos + size).arrayBuffer()); break; }
+    pos += size;
+  }
+  if (!moov) return null;
+
+  const boxes = (d) => {
+    const list = [];
+    for (let o = 0; o + 8 <= d.byteLength; ) {
+      const size = u32(d, o);
+      if (size < 8 || o + size > d.byteLength) break;
+      list.push({ type: tag(d, o + 4), data: new DataView(d.buffer, d.byteOffset + o + 8, size - 8) });
+      o += size;
+    }
+    return list;
+  };
+  const find = (d, ...path) => {
+    for (const t of path) {
+      const b = d && boxes(d).find((x) => x.type === t);
+      d = b ? b.data : null;
+    }
+    return d;
+  };
+
+  const trak = boxes(moov).filter((b) => b.type === "trak")
+    .find((b) => { const h = find(b.data, "mdia", "hdlr"); return h && tag(h, 8) === "soun"; });
+  const stbl = trak && find(trak.data, "mdia", "minf", "stbl");
+  if (!stbl) return null;
+  const stsd = find(stbl, "stsd"), stsz = find(stbl, "stsz"), stsc = find(stbl, "stsc");
+  const stco = find(stbl, "stco"), co64 = find(stbl, "co64");
+  if (!stsd || !stsz || !stsc || !(stco || co64) || u32(stsd, 4) !== 1 || tag(stsd, 12) !== "mp4a") return null;
+
+  // esds 裡的 AudioSpecificConfig：05 <長度> <設定>
+  const entry = new Uint8Array(stsd.buffer, stsd.byteOffset, stsd.byteLength);
+  let e = 0;
+  while (e + 4 < entry.length && tag(stsd, e) !== "esds") e++;
+  if (e + 4 >= entry.length) return null;
+  let q = e + 8; // 跳過 "esds" 與版本
+  const readTag = () => {
+    const t = entry[q++];
+    let len = 0, b;
+    do { b = entry[q++]; len = (len << 7) | (b & 0x7f); } while (b & 0x80);
+    return { t, len };
+  };
+  if (readTag().t !== 3) return null;
+  const flags = entry[q + 2];
+  q += 3 + (flags & 0x80 ? 2 : 0) + (flags & 0x40 ? 1 + entry[q + 3] : 0) + (flags & 0x20 ? 2 : 0);
+  if (readTag().t !== 4) return null;
+  q += 13;
+  if (readTag().t !== 5) return null;
+  const objectType = entry[q] >> 3;
+  const rateIndex = ((entry[q] & 7) << 1) | (entry[q + 1] >> 7);
+  const channels = (entry[q + 1] >> 3) & 15;
+  const rate = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000][rateIndex];
+  const shortFrame = (entry[q + 1] >> 2) & 1; // 960 取樣的特殊格式
+  if (objectType !== 2 || !rate || !channels || channels > 2 || shortFrame) return null;
+
+  const count = u32(stsz, 8), fixed = u32(stsz, 4);
+  if (!count) return null; // 分片式 mp4（部分瀏覽器錄音）沒有完整索引
+  const sizes = new Uint32Array(count), offsets = new Float64Array(count);
+  for (let i = 0; i < count; i++) sizes[i] = fixed || u32(stsz, 12 + i * 4);
+
+  const chunkCount = u32(stco || co64, 4), runs = u32(stsc, 4);
+  let k = 0;
+  for (let r = 0; r < runs; r++) {
+    const first = u32(stsc, 8 + r * 12), per = u32(stsc, 12 + r * 12);
+    const next = r + 1 < runs ? u32(stsc, 20 + r * 12) : chunkCount + 1;
+    for (let c = first; c < next && k < count; c++) {
+      let pos = stco ? u32(stco, 4 + c * 4) : u32(co64, c * 8) * 2 ** 32 + u32(co64, 4 + c * 8);
+      for (let n = 0; n < per && k < count; n++, k++) { offsets[k] = pos; pos += sizes[k]; }
+    }
+  }
+  if (k !== count || offsets[count - 1] + sizes[count - 1] > blob.size) return null;
+  return { sizes, offsets, rate, rateIndex, channels };
+}
+
+// 注意：samples 的記憶體會直接轉交給背景執行緒，呼叫後就不能再用
+async function encodeMp3(samples, kbps, filename, onProgress) {
+  const mins = Math.round(samples.length / COMPRESS_RATE / 60);
   const blobOut = await new Promise((resolve, reject) => {
     const worker = new Worker("mp3-worker.js");
     worker.onmessage = (e) => {
@@ -83,13 +252,66 @@ async function compressAudio(blob, { targetBytes = COMPRESS_TARGET_BYTES, onProg
       else if (m.type === "error") { worker.terminate(); reject(new Error(m.message)); }
     };
     worker.onerror = (e) => { worker.terminate(); reject(new Error(e.message || "壓縮執行緒錯誤")); };
-    // 用 transfer 直接把記憶體交給 worker，不多複製一份
     worker.postMessage({ samples, sampleRate: COMPRESS_RATE, kbps }, [samples.buffer]);
-    samples = null;
   });
+  return new File([blobOut], filename, { type: "audio/mpeg" });
+}
 
-  const base = (blob.name || "meeting").replace(/\.[^.]+$/, "");
-  return new File([blobOut], `${base}_壓縮.mp3`, { type: "audio/mpeg" });
+// 讀錄音長度（秒）；讀不到回傳 null（瀏覽器錄的 webm 常常沒寫長度）
+function probeDuration(blob) {
+  return new Promise((resolve) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("audio");
+    const finish = (d) => {
+      clearTimeout(timer);
+      URL.revokeObjectURL(url);
+      resolve(Number.isFinite(d) && d > 0 ? d : null);
+    };
+    const timer = setTimeout(() => finish(null), 5000);
+    a.preload = "metadata";
+    a.onloadedmetadata = () => finish(a.duration);
+    a.onerror = () => finish(null);
+    a.src = url;
+  });
+}
+
+// 在理想切點前後 30 秒內找最安靜的半秒，避免把一句話切成兩半
+function quietestCut(samples, ideal) {
+  const win = COMPRESS_RATE / 2, span = COMPRESS_RATE * 30;
+  let best = ideal, bestSum = Infinity;
+  for (let p = ideal - span; p + win <= Math.min(samples.length, ideal + span); p += win) {
+    let sum = 0;
+    for (let i = p; i < p + win; i += 4) sum += Math.abs(samples[i]);
+    if (sum < bestSum) { bestSum = sum; best = p + win / 2; }
+  }
+  return best;
+}
+
+// 切成數段 MP3，回傳 [{ blob, start, end }]（start / end 是整場錄音的秒數）
+// 一次只把一段放進記憶體，手機處理長錄音才不會爆掉
+async function splitAudio(source, name, onProgress) {
+  const total = source.length;
+  const n = Math.ceil(total / COMPRESS_RATE / SEGMENT_SEC);
+  const base = (name || "meeting").replace(/\.[^.]+$/, "");
+  const segments = [];
+  let from = 0;
+  for (let i = 0; i < n; i++) {
+    const last = i === n - 1;
+    const ideal = Math.floor((total * (i + 1)) / n);
+    const report = (t) => onProgress(`第 ${i + 1}/${n} 段：${t}`);
+    let samples = await source.read(from, last ? total : ideal + COMPRESS_RATE * 30, report);
+    if (!last) samples = samples.slice(0, quietestCut(samples, ideal - from));
+    const to = from + samples.length;
+    const file = await encodeMp3(samples, 24, `${base}_第${i + 1}段.mp3`, report);
+    segments.push({ blob: file, start: from / COMPRESS_RATE, end: to / COMPRESS_RATE });
+    from = to;
+  }
+  return segments;
+}
+
+function fmtTime(sec) {
+  const t = Math.max(0, Math.floor(sec)), p2 = (n) => String(n).padStart(2, "0");
+  return `${Math.floor(t / 3600)}:${p2(Math.floor(t / 60) % 60)}:${p2(t % 60)}`;
 }
 
 function fmtMB(bytes) { return (bytes / 1024 / 1024).toFixed(1) + "MB"; }
@@ -231,8 +453,31 @@ let chunks = [];
 let recording = false;
 let starting = false; // 防止快速連點時重複啟動（會造成多組計時器疊加，停止時清不乾淨）
 let startedAt = 0;
+let recordedSec = 0;
 let timerHandle = null;
 let audioCtx = null, analyser = null, analyserData = null, vuHandle = null;
+
+/* ── 防止螢幕自動鎖定（錄音中、處理中）──
+   手機一鎖屏，網頁錄音和上傳都可能中斷。切到別的 App 再回來時，
+   系統會收回鎖定，所以要重新申請。舊瀏覽器不支援就略過。 */
+let wakeLock = null;
+let processing = false;
+async function updateWakeLock() {
+  const want = recording || processing;
+  try {
+    if (want && !wakeLock && "wakeLock" in navigator && document.visibilityState === "visible") {
+      const lock = await navigator.wakeLock.request("screen");
+      lock.addEventListener("release", () => { if (wakeLock === lock) wakeLock = null; });
+      wakeLock = lock;
+      if (!recording && !processing) { wakeLock = null; await lock.release(); }
+    } else if (!want && wakeLock) {
+      const lock = wakeLock;
+      wakeLock = null;
+      await lock.release();
+    }
+  } catch { /* 省電模式等情況會被拒絕，不影響錄音 */ }
+}
+document.addEventListener("visibilitychange", updateWakeLock);
 
 async function startRecording() {
   if (recording || starting) return; // 錄音中或正在啟動時，忽略重複點擊
@@ -282,6 +527,7 @@ async function startRecording() {
   starting = false;
   recordBtn.disabled = false;
   startedAt = Date.now();
+  updateWakeLock();
   recordBtn.setAttribute("aria-pressed", "true");
   statusDot.classList.add("live");
   recordLabel.textContent = "再按一次停止";
@@ -317,6 +563,8 @@ function updateVu() {
 function stopRecording() {
   if (!recording) return;
   recording = false;
+  updateWakeLock();
+  recordedSec = (Date.now() - startedAt) / 1000;
   clearInterval(timerHandle);
   clearInterval(vuHandle);
   vuSegs.forEach((seg) => seg.classList.remove("on"));
@@ -331,7 +579,7 @@ function stopRecording() {
 async function onRecordingStopped() {
   statusText.textContent = "錄音結束，準備送出給 Gemini…";
   const blob = new Blob(chunks, { type: mediaRecorder.mimeType });
-  await processAudio(blob);
+  await processAudio(blob, recordedSec);
 }
 
 /* ── Worker 呼叫的輔助函式 ────────────────────────────────────── */
@@ -347,7 +595,12 @@ class GeminiError extends Error {
   constructor(status, message) { super(`（${status}）${message}`); this.status = status; }
 }
 
-// 呼叫一次 /generate，讀 Gemini 的串流（SSE），回傳 { text, usage }
+// 分段處理時，進度文字前面加上「第 1/3 段：」
+let busyPrefix = "";
+function setProgress(t) { busyText.textContent = busyPrefix + t; }
+
+// 呼叫一次 /generate，讀 Gemini 的串流（SSE），回傳 { text, usage, finish }
+// finish 是 Gemini 的結束原因："STOP" 才是正常寫完，"MAX_TOKENS" 等代表被截斷
 async function generateOnce({ base, user, file, model, extra, focus }) {
   const res = await fetch(base + "/generate", {
     method: "POST",
@@ -361,7 +614,7 @@ async function generateOnce({ base, user, file, model, extra, focus }) {
 
   const reader = res.body.getReader();
   const dec = new TextDecoder();
-  let buf = "", text = "", usage = {};
+  let buf = "", text = "", usage = {}, finish = "";
   const handleEvent = (raw) => {
     let ev = "message", data = "";
     for (const line of raw.split(/\r?\n/)) {
@@ -374,6 +627,7 @@ async function generateOnce({ base, user, file, model, extra, focus }) {
     if (j.error) throw new GeminiError(j.error.code || 500, j.error.message || "未知錯誤");
     const parts = j.candidates?.[0]?.content?.parts || [];
     text += parts.map((p) => p.text || "").join("");
+    if (j.candidates?.[0]?.finishReason) finish = j.candidates[0].finishReason;
     if (j.usageMetadata) usage = j.usageMetadata;
   };
 
@@ -387,33 +641,42 @@ async function generateOnce({ base, user, file, model, extra, focus }) {
       buf = buf.slice(idx).replace(/^\r?\n\r?\n/, "");
       handleEvent(raw);
     }
-    busyText.textContent = text
+    setProgress(text
       ? `Gemini 撰寫中…已產生 ${text.length.toLocaleString()} 字`
-      : "Gemini 正在聽錄音（長錄音需要一點時間）…";
+      : "Gemini 正在聽錄音（長錄音需要一點時間）…");
   }
   if (buf.trim()) handleEvent(buf);
   if (!text) throw new GeminiError(500, "Gemini 沒有回傳內容（可能被中斷），請再試一次。");
-  return { text, usage };
+  if (!finish) {
+    // 串流結束了卻沒有結束原因 = 連線中途斷掉，內容不完整，不能當成功
+    const err = new GeminiError(500, "Gemini 寫到一半連線中斷。");
+    err.partial = { text, usage, finish: "INTERRUPTED" };
+    throw err;
+  }
+  return { text, usage, finish };
 }
 
 // Gemini 太忙（503/500）時自動等一下再試；同模型試 4 次，最後改用 flash-lite
 async function generateWithRetry(opts) {
   const plan = [0, 5, 15, 30].map((d) => ({ model: opts.model, delay: d }));
   if (opts.model !== "gemini-flash-lite-latest") plan.push({ model: "gemini-flash-lite-latest", delay: 5 });
-  let lastErr;
+  let lastErr, partial = null;
   for (let i = 0; i < plan.length; i++) {
     const step = plan[i];
     const wasNetworkError = lastErr && !(lastErr instanceof GeminiError);
     for (let s = step.delay; s > 0; s--) {
-      busyText.textContent = `${wasNetworkError ? "網路連線中斷" : "Gemini 目前太忙"}，${s} 秒後重試（第 ${i + 1}/${plan.length} 次）…`;
+      setProgress(`${wasNetworkError ? "網路連線中斷" : "Gemini 目前太忙"}，${s} 秒後重試（第 ${i + 1}/${plan.length} 次）…`);
       await sleep(1000);
     }
-    busyText.textContent = "Gemini 正在聽錄音（長錄音需要一點時間）…";
+    setProgress("Gemini 正在聽錄音（長錄音需要一點時間）…");
     try {
       const r = await generateOnce({ ...opts, model: step.model });
       return { ...r, modelUsed: step.model };
     } catch (e) {
       lastErr = e;
+      if (e.partial && (!partial || e.partial.text.length > partial.text.length)) {
+        partial = { ...e.partial, modelUsed: step.model };
+      }
       // /generate 現在是長時間的串流連線（見 worker/worker.js），手機在這段
       // 期間切換 Wi-Fi/行動網路、進電梯或隧道，很容易讓連線中途斷掉——
       // 這種情況丟出的是普通的 fetch 錯誤，不是 GeminiError，但一樣值得
@@ -425,40 +688,174 @@ async function generateWithRetry(opts) {
       if (!isNetworkError && !isRetryableGeminiError) throw e;
     }
   }
+  if (partial) return partial; // 每次都斷線：保留最長的一份，後面會標示「不完整」
   throw lastErr;
 }
 
 function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 /* ── 呼叫 Worker（Gemini 處理）────────────────────────────────── */
-async function processAudio(blob) {
+// 每一段都附上的指示：聽到最後、標時間。時間用 [[分:秒]] 標，網頁再換算成整場時間
+function coverageInstruction(seg, index, total) {
+  return [
+    total > 1 ? `這是同一場錄音切成 ${total} 段中的第 ${index + 1} 段，只整理這一段，不要提到分段。` : "",
+    "請聽到錄音的最後一秒。中間可能有好幾分鐘沒人說話，那不代表結束；之後的對話一樣要整理，包含音量較小的一對一談話和工作交辦。",
+    "每個重點和待辦事項後面，用 [[分:秒]] 標出它在這個音檔裡的時間，例如 [[07:35]]，超過一小時寫 [[75:20]]。",
+    "聽不清楚的地方請註明「聽不清楚」，不要猜。",
+    "全部寫完後，最後單獨一行輸出 [[END 分:秒]]，填你聽到最後一句話的時間。",
+  ].filter(Boolean).join("\n");
+}
+
+// 把 [[分:秒]] 換成整場時間，並取出 [[END 分:秒]]
+function applyTimestamps(text, offset) {
+  let lastHeard = null;
+  let html = text.replace(/\[\[\s*END\s*(\d{1,3}):(\d{2})\s*\]\]/gi, (_, m, s) => {
+    lastHeard = offset + m * 60 + +s;
+    return "";
+  });
+  html = cleanFragment(html).replace(/\[\[\s*(\d{1,3}):(\d{2})\s*\]\]/g,
+    (_, m, s) => `<small style="color:#888">［${fmtTime(offset + m * 60 + +s)}］</small>`);
+  return { html, lastHeard };
+}
+
+function escapeHtml(t) {
+  return String(t).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+}
+
+// 上傳一段 → 產生記錄 → 刪暫存檔
+async function processSegment(blob, { base, user, extra, focus, waitOnQuota }) {
+  // 上傳的既有檔案（File 物件）保留原始檔名/副檔名，錄音產生的 Blob 才用猜的
+  const filename =
+    typeof File !== "undefined" && blob instanceof File && blob.name
+      ? blob.name
+      : "meeting." + (blob.type.includes("mp4") ? "m4a" : blob.type.includes("ogg") ? "ogg" : "webm");
+
+  let file;
+  for (let attempt = 1; ; attempt++) {
+    setProgress("上傳音檔中…");
+    try {
+      const form = new FormData();
+      form.append("audio", blob, filename);
+      form.append("user", user);
+      const upRes = await fetch(base + "/upload", { method: "POST", body: form });
+      const upText = await upRes.text();
+      if (upRes.status === 404) throw new GeminiError(404, "Worker 還是舊版（找不到 /upload），請到 Cloudflare 更新 Worker 程式碼。");
+      if (!upRes.ok) throw new GeminiError(upRes.status, cfError(upRes.status, upText) || upText || "上傳失敗");
+      ({ file } = JSON.parse(upText));
+      break;
+    } catch (e) {
+      if (attempt >= 3 || (e instanceof GeminiError && e.status < 500)) throw e;
+      setProgress("上傳中斷，5 秒後重試…");
+      await sleep(5000);
+    }
+  }
+
+  try {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const r = await generateWithRetry({ base, user, file, model: settings.model, extra, focus });
+        recordUsage({
+          model: r.modelUsed,
+          prompt: r.usage.promptTokenCount || 0,
+          output: r.usage.candidatesTokenCount || 0,
+          total: r.usage.totalTokenCount || 0,
+        });
+        return r;
+      } catch (e) {
+        // 分段連續送出，可能撞到「每分鐘 token 上限」，等過這一分鐘再試
+        if (!waitOnQuota || e.status !== 429 || attempt >= 3) throw e;
+        for (let s = 65; s > 0; s--) {
+          setProgress(`已達每分鐘額度，${s} 秒後繼續…`);
+          await sleep(1000);
+        }
+      }
+    }
+  } finally {
+    // 刪掉 Gemini 上的暫存檔（失敗也沒關係）
+    fetch(base + "/cleanup", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ user, name: file.name }),
+    }).catch(() => {});
+  }
+}
+
+const FINISH_TEXT = {
+  MAX_TOKENS: "寫到 Gemini 的長度上限，後面沒寫完",
+  INTERRUPTED: "連線多次中斷，後面沒寫完",
+};
+
+// 合併各段結果，並在最上面列出每段的處理狀況
+function mergeReports(results) {
+  const multi = results.length > 1;
+  const warnings = [];
+  const bodies = results.map((r, i) => {
+    const range = r.end ? `${fmtTime(r.start)}–${fmtTime(r.end)}` : "";
+    const label = multi ? `第 ${i + 1} 段（${range}）` : "這份記錄";
+    if (r.error) {
+      warnings.push(`${label}處理失敗，內容缺漏：${r.error}`);
+      return `<h2>${label}</h2><p>⚠ 這一段處理失敗，沒有內容。</p>`;
+    }
+    const { html, lastHeard } = applyTimestamps(r.text, r.start);
+    if (r.finish !== "STOP") {
+      warnings.push(`${label}不完整：${FINISH_TEXT[r.finish] || "Gemini 提前停止（" + r.finish + "）"}。`);
+    } else if (r.end && lastHeard !== null && r.end - lastHeard > 300) {
+      warnings.push(`${label}只整理到 ${fmtTime(lastHeard)}，之後可能沒人說話，也可能漏掉，請回聽確認。`);
+    }
+    return multi ? `<h2>▍${label}</h2>${html}` : html;
+  });
+  const box = warnings.length
+    ? `<div style="border:2px solid #c0392b;border-radius:8px;padding:8px 14px;margin:12px 0"><strong>⚠ 請注意</strong><ul>${
+        warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul></div>`
+    : "";
+  return { html: box + bodies.join("\n"), warnings };
+}
+
+async function processAudio(blob, knownDuration = null) {
   if (!settings.workerUrl) {
     alert("尚未設定 Worker 端點網址，請先到「⚙ 設定」填寫。");
     openSettings();
     return;
   }
 
-  // 太大的檔案先在瀏覽器裡自動壓縮成小 MP3，再送出
-  if (blob.size > MAX_UPLOAD_BYTES) {
-    const before = blob.size;
-    setBusy(true, `檔案 ${fmtMB(before)} 超過上限，先自動壓縮…`);
-    try {
-      blob = await compressAudio(blob, { onProgress: (t) => { busyText.textContent = t; } });
-      statusText.textContent = `已壓縮：${fmtMB(before)} → ${fmtMB(blob.size)}`;
-    } catch (e) {
-      console.error(e);
-      statusText.textContent = "自動壓縮失敗。";
-    } finally {
-      setBusy(false);
+  // 太長就分段、太大就壓縮，都在瀏覽器裡做完再送出
+  const original = blob;
+  let duration = knownDuration;
+  let segments = null;
+  setBusy(true, "檢查錄音長度…");
+  try {
+    if (!duration) duration = await probeDuration(blob);
+    const tooBig = blob.size > MAX_UPLOAD_BYTES;
+    const maybeLong = duration ? duration > SPLIT_OVER_SEC : blob.size > PROBE_BYTES;
+    if (tooBig || maybeLong) {
+      const progress = (t) => { busyText.textContent = t; };
+      const source = await openAudio(blob, progress);
+      duration = source.length / COMPRESS_RATE;
+      if (duration > SPLIT_OVER_SEC) {
+        segments = await splitAudio(source, blob.name, progress);
+        statusText.textContent = `錄音長 ${Math.round(duration / 60)} 分鐘，已分成 ${segments.length} 段處理。`;
+      } else if (tooBig) {
+        const base = (blob.name || "meeting").replace(/\.[^.]+$/, "");
+        const samples = await source.read(0, source.length, progress);
+        blob = await encodeMp3(samples, pickBitrate(duration, COMPRESS_TARGET_BYTES), `${base}_壓縮.mp3`, progress);
+        statusText.textContent = `已壓縮：${fmtMB(original.size)} → ${fmtMB(blob.size)}`;
+      }
     }
+  } catch (e) {
+    console.error(e);
+    statusText.textContent = "自動壓縮／分段失敗。";
+  } finally {
+    setBusy(false);
   }
 
-  if (blob.size > MAX_UPLOAD_BYTES) {
+  if (!segments && blob.size > MAX_UPLOAD_BYTES) {
     const mb = (blob.size / 1024 / 1024).toFixed(1);
     const limitMb = (MAX_UPLOAD_BYTES / 1024 / 1024).toFixed(0);
     statusText.textContent = `檔案 ${mb}MB 超過目前上限（約 ${limitMb}MB），已取消上傳。`;
+    lastFailedBlob = original; // 剛錄好的錄音也要能救回來
+    downloadRawBtn.hidden = false;
     alert(
-      `這個音檔有 ${mb}MB，自動壓縮後仍超過上限（約 ${limitMb}MB），或壓縮失敗` +
+      `這個音檔有 ${mb}MB，超過上限（約 ${limitMb}MB），自動壓縮／分段也失敗了` +
       `（手機記憶體不足時常見，通常是錄音太長）。\n\n` +
       `可以試試：\n` +
       `1) 改用電腦瀏覽器開這個網頁上傳，電腦記憶體比較夠；\n` +
@@ -466,63 +863,62 @@ async function processAudio(blob) {
     );
     return;
   }
+  if (!segments) segments = [{ blob, start: 0, end: duration || 0 }];
 
   const hit = wouldExceed(settings.model);
   if (hit.length && !confirm(hit.join("\n") + "\n\n仍要嘗試送出嗎？")) {
     statusText.textContent = "已取消送出。";
+    lastFailedBlob = original;
+    downloadRawBtn.hidden = false;
     return;
   }
 
   setBusy(true, "上傳音檔並請 Gemini 整理會議記錄…");
   try {
-    // 上傳的既有檔案（File 物件）保留原始檔名/副檔名，錄音產生的 Blob 才用猜的
-    const filename =
-      typeof File !== "undefined" && blob instanceof File && blob.name
-        ? blob.name
-        : "meeting." + (blob.type.includes("mp4") ? "m4a" : blob.type.includes("ogg") ? "ogg" : "webm");
     const base = settings.workerUrl.replace(/\/$/, "");
     const user = settings.userId || "";
+    const userExtra = (extraInput.value || "").trim();
+    const focus = $("focusSelect").value || "general";
+    const n = segments.length;
+    const results = [];
+    let stopReason = null; // 額度用完就不再送後面的段落
 
-    // ① 上傳音檔到 Gemini（Worker 很快就回應）
-    busyText.textContent = "上傳音檔中…";
-    const form = new FormData();
-    form.append("audio", blob, filename);
-    form.append("user", user);
-    const upRes = await fetch(base + "/upload", { method: "POST", body: form });
-    const upText = await upRes.text();
-    if (upRes.status === 404) throw new Error("Worker 還是舊版（找不到 /upload），請到 Cloudflare 更新 Worker 程式碼。");
-    if (!upRes.ok) throw new Error(cfError(upRes.status, upText) || upText || `上傳失敗（${upRes.status}）`);
-    const { file } = JSON.parse(upText);
+    for (let i = 0; i < n; i++) {
+      const seg = segments[i];
+      busyPrefix = n > 1 ? `第 ${i + 1}/${n} 段：` : "";
+      if (stopReason) { results.push({ start: seg.start, end: seg.end, error: stopReason }); continue; }
+      try {
+        const r = await processSegment(seg.blob, {
+          base, user, focus, waitOnQuota: n > 1,
+          extra: [userExtra, coverageInstruction(seg, i, n)].filter(Boolean).join("\n\n"),
+        });
+        results.push({ ...r, start: seg.start, end: seg.end });
+      } catch (e) {
+        // 還沒有任何一段成功，或只有一段：照原本的方式回報錯誤
+        const quota = e.status === 429;
+        if (n === 1 || (e.status >= 400 && e.status < 500 && !quota && !results.some((r) => r.text))) throw e;
+        const msg = quota ? "已達 Gemini 免費額度上限（429）" : String(e.message || e);
+        results.push({ start: seg.start, end: seg.end, error: msg });
+        if (quota) stopReason = msg;
+      }
+    }
+    const ok = results.filter((r) => r.text);
+    if (!ok.length) throw new Error(results[0].error);
 
-    // ② 請 Gemini 產生會議記錄（串流，邊寫邊傳回來）；太忙就自動重試
-    const { text, usage, modelUsed } = await generateWithRetry({
-      base, user, file,
-      model: settings.model,
-      extra: extraInput.value || "",
-      focus: $("focusSelect").value || "general",
-    });
-
-    // ③ 刪掉 Gemini 上的暫存檔（失敗也沒關係）
-    fetch(base + "/cleanup", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ user, name: file.name }),
-    }).catch(() => {});
-
-    recordUsage({
-      model: modelUsed,
-      prompt: usage.promptTokenCount || 0,
-      output: usage.candidatesTokenCount || 0,
-      total: usage.totalTokenCount || 0,
-    });
-    lastReportHtml = text;
-    resultFrame.srcdoc = buildPreview(text);
+    const { html, warnings } = mergeReports(results);
+    const tokens = ok.reduce((sum, r) => sum + (r.usage.totalTokenCount || 0), 0);
+    const other = [...new Set(ok.map((r) => r.modelUsed))].filter((m) => m !== settings.model);
+    lastReportHtml = html;
+    resultFrame.srcdoc = buildPreview(html);
     resultSection.hidden = false;
     saveBtn.disabled = false;
-    statusText.textContent = `完成。本次用了 ${(usage.totalTokenCount || 0).toLocaleString()} tokens。` +
-      (modelUsed !== settings.model ? `（${settings.model} 太忙，改用 ${modelUsed} 產生）` : "");
-    downloadRawBtn.hidden = true; // 成功了就不用留救援按鈕
-    lastFailedBlob = null;
+    statusText.textContent =
+      (warnings.length ? `⚠ 記錄可能不完整，請看報告最上方的 ${warnings.length} 項提醒。` : "完成。") +
+      (n > 1 ? `共 ${n} 段，` : "") + `本次用了 ${tokens.toLocaleString()} tokens。` +
+      (other.length ? `（${settings.model} 太忙，部分改用 ${other.join("、")} 產生）` : "");
+    // 有缺漏時保留原始錄音，讓使用者能下載後重試
+    lastFailedBlob = warnings.length ? original : null;
+    downloadRawBtn.hidden = !warnings.length;
   } catch (e) {
     const msg = String(e.message || e);
     if (/429|resource_exhausted|quota|rate limit/i.test(msg)) {
@@ -530,16 +926,19 @@ async function processAudio(blob) {
     } else {
       statusText.textContent = "處理失敗，請重試。";
     }
-    lastFailedBlob = blob; // 保留這次的錄音，讓使用者能救回原始檔案
+    lastFailedBlob = original; // 保留這次的錄音，讓使用者能救回原始檔案
     downloadRawBtn.hidden = false;
     alert("處理失敗：\n" + msg);
   } finally {
+    busyPrefix = "";
     setBusy(false);
     updateQuotaPanel();
   }
 }
 
 function setBusy(busy, msg) {
+  processing = busy;
+  updateWakeLock();
   busyRow.hidden = !busy;
   busyText.textContent = msg || "處理中…";
   recordBtn.disabled = busy;
