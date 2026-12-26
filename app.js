@@ -84,14 +84,16 @@ async function decodeToSamples(blob, onProgress) {
 
 /* 開啟音檔，回傳 { length, read(from, to) }，單位是 16kHz 的取樣數。
    瀏覽器一次解碼整個長檔會失敗（48kHz 約 90 分鐘就超過單次上限），手機記憶體
-   也不夠。所以 iPhone / Apple Watch 的 .m4a 改成每次只讀 5 分鐘來解碼；
+   也不夠。所以先找出每個音框在檔案裡的位置，每次只讀 5 分鐘來解碼。支援：
+     - iPhone / Apple Watch 的 .m4a，以及網頁錄音產生的分段 mp4（AAC 或 Opus）
+     - 網頁錄音的 webm、ogg（Opus）
    其他格式才用原本的整檔解碼。 */
 async function openAudio(blob, onProgress) {
   onProgress("讀取音檔中…");
   try {
-    const aac = await parseM4a(blob);
-    if (aac) {
-      const source = aacSource(blob, aac);
+    const index = (await parseM4a(blob)) || (await parseWebm(blob)) || (await parseOgg(blob));
+    if (index) {
+      const source = frameSource(blob, index);
       await source.read(0, Math.min(source.length, COMPRESS_RATE * 5), () => {}); // 先試解 5 秒
       return source;
     }
@@ -104,45 +106,41 @@ async function openAudio(blob, onProgress) {
 }
 
 const AAC_FRAME = 1024; // 每個 AAC 音框的取樣數
+const OPUS_RATE = 48000; // Opus 的時間單位固定是 48kHz
+const OPUS_PREROLL_SEC = 0.08; // Opus 從中間開始解碼，前 80ms 還不準，要多解再丟掉
 const DECODE_CHUNK_SEC = 300;
 
-function aacSource(blob, { sizes, offsets, rate, rateIndex, channels }) {
-  const length = Math.floor((sizes.length * AAC_FRAME * COMPRESS_RATE) / rate);
-  const toFrame = (n) => Math.min(sizes.length, Math.round((n / COMPRESS_RATE) * (rate / AAC_FRAME)));
+/* 音框索引：{ codec: "aac" | "opus", sizes, offsets, rate, frameLen, channels, rateIndex }
+   sizes / offsets 是每個音框在檔案裡的大小與位置，frameLen 是每個音框的取樣數 */
+function frameSource(blob, index) {
+  const { codec, sizes, offsets, rate, frameLen } = index;
+  const length = Math.floor((sizes.length * frameLen * COMPRESS_RATE) / rate);
+  const toFrame = (n) => Math.min(sizes.length, Math.round((n / COMPRESS_RATE) * (rate / frameLen)));
+  const toSample = (frames) => Math.floor((frames * frameLen * COMPRESS_RATE) / rate);
+  const preroll = codec === "opus" ? Math.ceil((OPUS_PREROLL_SEC * rate) / frameLen) : 0;
 
-  // 把第 a～b 個音框加上 ADTS 標頭，變成瀏覽器能單獨解碼的 AAC 檔
+  // 把第 a～b 個音框重新包裝成瀏覽器能單獨解碼的小檔
   async function decodeFrames(a, b) {
-    const lo = offsets[a], hi = offsets[b - 1] + sizes[b - 1];
+    const start = Math.max(0, a - preroll);
+    const lo = offsets[start], hi = offsets[b - 1] + sizes[b - 1];
     const raw = new Uint8Array(await blob.slice(lo, hi).arrayBuffer());
-    let total = 0;
-    for (let i = a; i < b; i++) total += sizes[i] + 7;
-    const out = new Uint8Array(total);
-    let w = 0;
-    for (let i = a; i < b; i++) {
-      const len = sizes[i] + 7;
-      out[w] = 0xff;
-      out[w + 1] = 0xf1;
-      out[w + 2] = (1 << 6) | (rateIndex << 2) | (channels >> 2); // AAC-LC
-      out[w + 3] = ((channels & 3) << 6) | (len >> 11);
-      out[w + 4] = (len >> 3) & 0xff;
-      out[w + 5] = ((len & 7) << 5) | 0x1f;
-      out[w + 6] = 0xfc;
-      out.set(raw.subarray(offsets[i] - lo, offsets[i] - lo + sizes[i]), w + 7);
-      w += len;
-    }
-    return toMonoInt16(await decodeToBuffer(out.buffer));
+    const frames = [];
+    for (let i = start; i < b; i++) frames.push(raw.subarray(offsets[i] - lo, offsets[i] - lo + sizes[i]));
+    const file = codec === "opus" ? packOgg(frames, index) : packAdts(frames, index);
+    const samples = toMonoInt16(await decodeToBuffer(file.buffer));
+    return samples.subarray(toSample(a - start));
   }
 
   return {
     length,
     async read(from, to, onProgress = () => {}) {
       const a = toFrame(from), b = toFrame(to);
-      const step = Math.ceil((DECODE_CHUNK_SEC * rate) / AAC_FRAME);
+      const step = Math.ceil((DECODE_CHUNK_SEC * rate) / frameLen);
       const out = new Int16Array(to - from);
       for (let f = a; f < b; f += step) {
         onProgress(`解碼音檔中…${Math.floor(((f - a) / (b - a)) * 100)}%`);
         const part = await decodeFrames(f, Math.min(b, f + step));
-        const at = Math.floor(((f - a) * AAC_FRAME * COMPRESS_RATE) / rate);
+        const at = toSample(f - a);
         if (at < out.length) out.set(part.subarray(0, out.length - at), at);
       }
       return out;
@@ -150,7 +148,207 @@ function aacSource(blob, { sizes, offsets, rate, rateIndex, channels }) {
   };
 }
 
-// 讀 .m4a 的索引，找出每個 AAC 音框的位置。不是一般的 AAC-LC m4a 就回傳 null
+// AAC：每個音框前面加上 ADTS 標頭
+function packAdts(frames, { rateIndex, channels }) {
+  const out = new Uint8Array(frames.reduce((sum, f) => sum + f.length + 7, 0));
+  let w = 0;
+  for (const f of frames) {
+    const len = f.length + 7;
+    out[w] = 0xff;
+    out[w + 1] = 0xf1;
+    out[w + 2] = (1 << 6) | (rateIndex << 2) | (channels >> 2); // AAC-LC
+    out[w + 3] = ((channels & 3) << 6) | (len >> 11);
+    out[w + 4] = (len >> 3) & 0xff;
+    out[w + 5] = ((len & 7) << 5) | 0x1f;
+    out[w + 6] = 0xfc;
+    out.set(f, w + 7);
+    w += len;
+  }
+  return out;
+}
+
+const OGG_CRC = Uint32Array.from({ length: 256 }, (_, i) => {
+  let r = i << 24;
+  for (let k = 0; k < 8; k++) r = (r << 1) ^ (r & 0x80000000 ? 0x04c11db7 : 0);
+  return r;
+});
+
+// Opus：包成 Ogg 檔
+function packOgg(frames, { channels, frameLen }) {
+  const text = (t) => Array.from(t, (c) => c.charCodeAt(0));
+  const pages = [];
+  // granule 是到這一頁結束為止的取樣數；type：2 = 第一頁，4 = 最後一頁
+  const addPage = (packets, granule, type) => {
+    const lacing = [];
+    for (const p of packets) {
+      for (let n = p.length; ; n -= 255) { lacing.push(Math.min(n, 255)); if (n < 255) break; }
+    }
+    const page = new Uint8Array(27 + lacing.length + packets.reduce((sum, p) => sum + p.length, 0));
+    const d = new DataView(page.buffer);
+    page.set(text("OggS"));
+    page[5] = type;
+    d.setUint32(6, granule, true); // 一次最多 5 分鐘，不會超過 32 位元
+    d.setUint32(14, 1, true);
+    d.setUint32(18, pages.length, true);
+    page[26] = lacing.length;
+    page.set(lacing, 27);
+    let w = 27 + lacing.length;
+    for (const p of packets) { page.set(p, w); w += p.length; }
+    let crc = 0;
+    for (let i = 0; i < page.length; i++) crc = (crc << 8) ^ OGG_CRC[(crc >>> 24) ^ page[i]];
+    d.setUint32(22, crc >>> 0, true);
+    pages.push(page);
+  };
+
+  // OpusHead：版本 1、聲道數、pre-skip 0、48kHz、增益 0、一般聲道配置
+  addPage([Uint8Array.from([...text("OpusHead"), 1, channels, 0, 0, 0x80, 0xbb, 0, 0, 0, 0, 0])], 0, 2);
+  addPage([Uint8Array.from([...text("OpusTags"), 0, 0, 0, 0, 0, 0, 0, 0])], 0, 0);
+  let packets = [], segs = 0;
+  frames.forEach((f, i) => {
+    const need = Math.floor(f.length / 255) + 1; // 一頁最多 255 格
+    if (segs + need > 255) { addPage(packets, i * frameLen, 0); packets = []; segs = 0; }
+    packets.push(f);
+    segs += need;
+  });
+  addPage(packets, frames.length * frameLen, 4);
+
+  const out = new Uint8Array(pages.reduce((sum, p) => sum + p.length, 0));
+  let w = 0;
+  for (const p of pages) { out.set(p, w); w += p.length; }
+  return out;
+}
+
+// 循序讀檔：一次抓 1MB 進來慢慢用，避免每個小區塊都讀一次檔案，也不用整檔載入。
+// 回傳 pos 開始、最多 len 位元組的 DataView（靠近檔尾時會比較短）
+function blobReader(blob) {
+  const WINDOW = 1024 * 1024;
+  let base = 0, buf = new ArrayBuffer(0);
+  return async (pos, len) => {
+    const end = Math.min(blob.size, pos + len);
+    if (pos < base || end > base + buf.byteLength) {
+      buf = await blob.slice(pos, Math.max(end, pos + WINDOW)).arrayBuffer();
+      base = pos;
+    }
+    return new DataView(buf, pos - base, Math.max(0, end - pos));
+  };
+}
+
+// 收集 Opus 音框的位置。每個音框長度必須一樣，否則時間會算錯，add() 會丟出錯誤
+function opusFrames(channels) {
+  const sizes = [], offsets = [];
+  let frameLen = 0;
+  return {
+    async add(read, offset, size) {
+      const d = await read(offset, Math.min(size, 2));
+      if (!d.byteLength) throw new Error("Opus 音框是空的");
+      // 第一個位元組（TOC）記錄這個音框有多長，見 RFC 6716 第 3.1 節
+      const toc = d.getUint8(0), config = toc >> 3, code = toc & 3;
+      const ms = config < 12 ? [10, 20, 40, 60][config & 3] : config < 16 ? [10, 20][config & 1] : [2.5, 5, 10, 20][config & 3];
+      const n = code === 0 ? 1 : code < 3 ? 2 : d.byteLength > 1 ? d.getUint8(1) & 63 : 0;
+      const len = (ms * n * OPUS_RATE) / 1000;
+      if (!len || (frameLen && len !== frameLen)) throw new Error("Opus 音框長度不固定");
+      frameLen = len;
+      sizes.push(size);
+      offsets.push(offset);
+    },
+    result: () => (sizes.length ? { codec: "opus", sizes, offsets, rate: OPUS_RATE, frameLen, channels } : null),
+  };
+}
+
+// 讀 OpusHead（webm / ogg 都有），回傳聲道數；超過雙聲道的特殊配置回傳 0
+function opusHeadChannels(d) {
+  if (d.byteLength < 19 || d.getUint32(0) !== 0x4f707573 || d.getUint32(4) !== 0x48656164) return 0; // "OpusHead"
+  const channels = d.getUint8(9);
+  return d.getUint8(18) === 0 && channels <= 2 ? channels : 0;
+}
+
+// 讀 webm（Chrome / Android 網頁錄音）裡每個 Opus 音框的位置。不是就回傳 null
+async function parseWebm(blob) {
+  const read = blobReader(blob);
+  if (blob.size < 4 || (await read(0, 4)).getUint32(0) !== 0x1a45dfa3) return null;
+
+  // 只需要走進這幾層，其他區塊直接跳過。邊錄邊存的 webm 沒寫 Segment 和 Cluster
+  // 的長度，但這兩層本來就要走進去，所以不需要知道
+  const ENTER = new Set([0x18538067 /* Segment */, 0x1654ae6b /* Tracks */, 0xae /* TrackEntry */,
+    0x1f43b675 /* Cluster */, 0xa0 /* BlockGroup */]);
+  let track = {}, opus = null, frames = null;
+  for (let pos = 0; pos < blob.size; ) {
+    const h = await read(pos, 12);
+    // 標頭：<ID><長度>，兩者都是可變長度，開頭有幾個 0 就多幾個位元組
+    const idLen = Math.clz32(h.getUint8(0)) - 23;
+    if (idLen > 4 || idLen >= h.byteLength) break; // 檔尾不完整（錄音中斷）就用前面讀到的
+    let id = 0;
+    for (let i = 0; i < idLen; i++) id = id * 256 + h.getUint8(i);
+    const first = h.getUint8(idLen), sizeLen = Math.clz32(first) - 23;
+    if (sizeLen > 8 || idLen + sizeLen > h.byteLength) break;
+    let size = first & (0xff >> sizeLen);
+    for (let i = 1; i < sizeLen; i++) size = size * 256 + h.getUint8(idLen + i);
+    pos += idLen + sizeLen;
+
+    if (id === 0xae) track = {};
+    if (ENTER.has(id)) continue;
+    if (pos + size > blob.size) break;
+
+    if (id === 0xd7) { // TrackNumber
+      track.number = (await read(pos + size - 1, 1)).getUint8(0);
+    } else if (id === 0x63a2) { // CodecPrivate
+      track.channels = opusHeadChannels(await read(pos, size));
+    } else if (id === 0xa3 || id === 0xa1) { // SimpleBlock / Block
+      if (!opus) {
+        if (!track.channels) return null;
+        opus = track;
+        frames = opusFrames(opus.channels);
+      }
+      const b = await read(pos, 4); // 軌道編號 1、時間 2、旗標 1
+      if (b.getUint8(0) === (0x80 | opus.number)) {
+        if (b.getUint8(3) & 0x06) return null; // 一個區塊塞多個音框，網頁錄音不會這樣
+        await frames.add(read, pos + 4, size - 4);
+      }
+    }
+    pos += size;
+  }
+  return frames && frames.result();
+}
+
+// 讀 ogg（Firefox 網頁錄音）裡每個 Opus 音框的位置。不是就回傳 null
+async function parseOgg(blob) {
+  const read = blobReader(blob);
+  let frames = null, serial = 0, skip = 1; // 第一頁是 OpusHead，之後還有一個 OpusTags 要跳過
+  for (let pos = 0; pos + 27 <= blob.size; ) {
+    const h = await read(pos, 27 + 255);
+    if (h.getUint32(0) !== 0x4f676753) { if (pos) break; return null; } // "OggS"
+    const count = h.getUint8(26);
+    if (h.byteLength < 27 + count) break;
+    const lacing = Array.from({ length: count }, (_, i) => h.getUint8(27 + i));
+    const continued = h.getUint8(5) & 1, pageSerial = h.getUint32(14);
+    let at = pos + 27 + count;
+    const next = at + lacing.reduce((sum, n) => sum + n, 0);
+    if (next > blob.size) break;
+
+    if (!frames) {
+      const channels = opusHeadChannels(await read(at, next - at));
+      if (!channels) return null;
+      frames = opusFrames(channels);
+      serial = pageSerial;
+    } else {
+      if (pageSerial !== serial) return null;
+      if (!skip && (continued || lacing[count - 1] === 255)) return null; // 音框跨頁，位置不連續
+      let size = 0;
+      for (const n of lacing) {
+        size += n;
+        if (n === 255) continue;
+        if (skip) skip--;
+        else await frames.add(read, at, size);
+        at += size;
+        size = 0;
+      }
+    }
+    pos = next;
+  }
+  return frames && frames.result();
+}
+
+// 讀 .m4a / 分段 mp4，找出每個音框的位置。不是 AAC-LC 或 Opus 就回傳 null
 async function parseM4a(blob) {
   const u32 = (d, o) => d.getUint32(o);
   const tag = (d, o) => String.fromCharCode(d.getUint8(o), d.getUint8(o + 1), d.getUint8(o + 2), d.getUint8(o + 3));
@@ -192,9 +390,72 @@ async function parseM4a(blob) {
     .find((b) => { const h = find(b.data, "mdia", "hdlr"); return h && tag(h, 8) === "soun"; });
   const stbl = trak && find(trak.data, "mdia", "minf", "stbl");
   if (!stbl) return null;
+
+  // 分段 mp4 邊錄邊存，每隔一小段就有一個 moof，記錄接下來那段音框的大小
+  async function fragments() {
+    const sizes = [], offsets = [];
+    const trackId = (() => { const h = find(trak.data, "tkhd"); return u32(h, h.getUint8(0) === 1 ? 20 : 12); })();
+    const mvex = find(moov, "mvex");
+    const trex = mvex && boxes(mvex).find((b) => b.type === "trex" && u32(b.data, 4) === trackId);
+    const read = blobReader(blob);
+    for (let pos = 0; pos + 8 <= blob.size; ) {
+      const h = await read(pos, 16);
+      let size = u32(h, 0);
+      if (size === 1 && h.byteLength === 16) size = u32(h, 8) * 2 ** 32 + u32(h, 12);
+      if (size === 0) size = blob.size - pos;
+      if (size < 8) break;
+      if (tag(h, 4) === "moof" && pos + size <= blob.size) {
+        for (const { type, data } of boxes(await read(pos + 8, size - 8))) {
+          const tfhd = type === "traf" && find(data, "tfhd");
+          if (!tfhd || u32(tfhd, 4) !== trackId) continue;
+          const flags = u32(tfhd, 0);
+          let o = 8, base = pos, defaultSize = trex ? u32(trex.data, 16) : 0;
+          if (flags & 0x1) { base = u32(tfhd, o) * 2 ** 32 + u32(tfhd, o + 4); o += 8; }
+          if (flags & 0x2) o += 4;
+          if (flags & 0x8) o += 4;
+          if (flags & 0x10) defaultSize = u32(tfhd, o);
+          let at = base;
+          for (const { data: trun } of boxes(data).filter((b) => b.type === "trun")) {
+            const f = u32(trun, 0), n = u32(trun, 4);
+            let p = 8;
+            if (f & 0x1) { at = base + trun.getInt32(p); p += 4; }
+            if (f & 0x4) p += 4;
+            for (let i = 0; i < n; i++) {
+              if (f & 0x100) p += 4;
+              const len = f & 0x200 ? u32(trun, p) : defaultSize;
+              if (f & 0x200) p += 4;
+              if (f & 0x400) p += 4;
+              if (f & 0x800) p += 4;
+              if (!len || at + len > blob.size) return { sizes, offsets }; // 檔尾不完整（錄音中斷）
+              sizes.push(len);
+              offsets.push(at);
+              at += len;
+            }
+          }
+        }
+      }
+      pos += size;
+    }
+    return { sizes, offsets };
+  }
+
   const stsd = find(stbl, "stsd"), stsz = find(stbl, "stsz"), stsc = find(stbl, "stsc");
   const stco = find(stbl, "stco"), co64 = find(stbl, "co64");
-  if (!stsd || !stsz || !stsc || !(stco || co64) || u32(stsd, 4) !== 1 || tag(stsd, 12) !== "mp4a") return null;
+  if (!stsd || !stsz || !stsc || !(stco || co64) || u32(stsd, 4) !== 1) return null;
+  const count = u32(stsz, 8), fixed = u32(stsz, 4);
+
+  if (tag(stsd, 12) === "Opus") { // Chrome 錄的 audio/mp4 裡面其實是 Opus
+    // 音訊設定固定 36 位元組，後面接 dOps：版本 1、聲道數 1、…、聲道配置在第 10 位
+    const dOps = find(new DataView(stsd.buffer, stsd.byteOffset + 8 + 36, stsd.byteLength - 8 - 36), "dOps");
+    if (count || !dOps || dOps.byteLength < 11 || dOps.getUint8(10) !== 0) return null;
+    const channels = dOps.getUint8(1);
+    if (!channels || channels > 2) return null;
+    const { sizes, offsets } = await fragments();
+    const frames = opusFrames(channels), read = blobReader(blob);
+    for (let i = 0; i < sizes.length; i++) await frames.add(read, offsets[i], sizes[i]);
+    return frames.result();
+  }
+  if (tag(stsd, 12) !== "mp4a") return null;
 
   // esds 裡的 AudioSpecificConfig：05 <長度> <設定>
   const entry = new Uint8Array(stsd.buffer, stsd.byteOffset, stsd.byteLength);
@@ -221,8 +482,11 @@ async function parseM4a(blob) {
   const shortFrame = (entry[q + 1] >> 2) & 1; // 960 取樣的特殊格式
   if (objectType !== 2 || !rate || !channels || channels > 2 || shortFrame) return null;
 
-  const count = u32(stsz, 8), fixed = u32(stsz, 4);
-  if (!count) return null; // 分片式 mp4（部分瀏覽器錄音）沒有完整索引
+  const info = { codec: "aac", rate, rateIndex, channels, frameLen: AAC_FRAME };
+  if (!count) { // 分段 mp4（iPhone 網頁錄音）：索引分散在每個 moof 裡
+    const { sizes, offsets } = await fragments();
+    return sizes.length ? { ...info, sizes, offsets } : null;
+  }
   const sizes = new Uint32Array(count), offsets = new Float64Array(count);
   for (let i = 0; i < count; i++) sizes[i] = fixed || u32(stsz, 12 + i * 4);
 
@@ -237,7 +501,7 @@ async function parseM4a(blob) {
     }
   }
   if (k !== count || offsets[count - 1] + sizes[count - 1] > blob.size) return null;
-  return { sizes, offsets, rate, rateIndex, channels };
+  return { ...info, sizes, offsets };
 }
 
 // 注意：samples 的記憶體會直接轉交給背景執行緒，呼叫後就不能再用
